@@ -181,3 +181,44 @@ def test_select_fast_and_edge_cases():
         # Compare against canonical_topk over finite entries (matching Select's finite-only contract).
         ref_in = torch.where(torch.isfinite(scores), scores, torch.tensor(float("-inf"), device="cuda"))
         assert_same((out_s, out_i), canonical_topk(ref_in, k))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("return_scores", [True, False])
+def test_refine16_exact(dtype, return_scores):
+    """16-row RefineSm100 (triggered at seq_len_kv >= 256K) matches exact canonical top-k on non-multiple rows."""
+    q, kv, s, w, ks, ke = make_call(33, 262144, dtype, seed=23)
+    got = flashtopk.Selector(TOPK, dtype=dtype, pruning="always", return_scores=return_scores).run(q, kv, w, ks, ke, s)
+    ref = canonical_topk(dense_scores(q, kv, s, w, ks, ke))
+    if return_scores:
+        assert_same(got, ref)
+    else:
+        assert bool((got == ref[1]).all())
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("seq_len_kv", [140000, 262144])
+def test_adaptive_scan_fallback_refine_empty_windows(dtype, seq_len_kv, monkeypatch):
+    """When adaptive pruning chooses full scan (flag == 0), every prune_refine call must receive empty windows
+    (prune_ks / prune24_ks) and leave the scan's candidates untouched — critical on SM90 where RefineSm90 ignores
+    flag/expected_flag and relies solely on empty windows."""
+    q, kv, s, w, ks, ke = make_call(520, seq_len_kv, dtype, seed=25)
+    orig_prune_refine = launch.prune_refine
+    refine_windows = []
+
+    def spy_prune_refine(q_, kv_, kvs_, knsc_, w_, mask_, r_ks, r_ke, *args, **kwargs):
+        refine_windows.append((r_ks.clone(), r_ke.clone()))
+        return orig_prune_refine(q_, kv_, kvs_, knsc_, w_, mask_, r_ks, r_ke, *args, **kwargs)
+
+    monkeypatch.setattr(launch, "prune_refine", spy_prune_refine)
+    # Seed the caching allocator with non-zero bits at mask_shape so torch.empty() in prune_mask
+    # contains dirty memory, matching steady-state serving (second and subsequent calls).
+    dirty = torch.full(launch.mask_shape(520, seq_len_kv), -1, dtype=torch.int32, device="cuda")
+    del dirty
+    sel = flashtopk.Selector(TOPK, dtype=dtype, pruning="adaptive", return_scores=True)
+    got = sel.run(q, kv, w, ks, ke, s)
+    assert sel.last_info.pruned is False
+    assert_same(got, canonical_topk(dense_scores(q, kv, s, w, ks, ke)))
+    assert refine_windows, "adaptive path should invoke prune_refine"
+    for r_ks, r_ke in refine_windows:
+        assert bool((r_ks >= r_ke).all()), "prune_refine received non-empty windows when adaptive chose full scan"

@@ -369,8 +369,10 @@ class Selector:
                     q24, w24, _, _, _ = plan.operands(PRUNE_COLS_24)
                     launch.prune_mask(q24, kv, kv_scales, knsc, w24, allowance, prune24_ks, ke,
                                       origin, inv_delta, th_bucket, mask=mask, flag=self._flag, expected_flag=2)
-                    launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, ks, ke, *gate,
-                                        flag=self._flag, expected_flag=-1)
+                    launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, prune_ks, ke, *gate,
+                                        flag=self._flag, expected_flag=1, block_q=16)
+                    launch.prune_refine(q, kv, kv_scales, knsc, weights, mask, prune24_ks, ke, *gate,
+                                        flag=self._flag, expected_flag=2, block_q=8)
                 else:
                     launch.prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, prune_ks, ke, *gate,
                                       flag=self._flag, expected_flag=1)
