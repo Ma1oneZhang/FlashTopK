@@ -83,9 +83,9 @@ def scan_kv_splits(num_q: int, seq_len_kv: int, sm_count: int) -> int:
 def pick_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int) -> Tuple[int, int, int]:
     """Return ``(num_splits, full_tiles, tail_chunks)`` for ScanSm100.
 
-    When query tiles exceed one wave (up to 8 full waves) and leave a partial tail wave, keep full waves
-    single-split (register cursor, zero atomics) and split only the tail tiles across KV in ``tail_chunks`` pieces
-    so the last wave fills the GPU. Otherwise fall back to uniform ``scan_kv_splits``.
+    When query tiles exceed one wave and leave a partial tail wave, keep full waves single-split
+    (register cursor, zero atomics) and split only the tail tiles across KV in ``tail_chunks``
+    pieces so the last wave fills the GPU. Otherwise fall back to uniform ``scan_kv_splits``.
     """
     num_tiles = math.ceil(num_q / NEXT_N)
     if num_tiles < sm_count:
@@ -93,10 +93,10 @@ def pick_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int) -> Tuple[int,
     full_waves = num_tiles // sm_count
     tail = num_tiles % sm_count
     total_kv_blocks = math.ceil(seq_len_kv / BLOCK_KV)
-    if tail == 0 or full_waves > 8 or total_kv_blocks < 16:
+    if tail == 0 or total_kv_blocks < 16:
         return 1, num_tiles, 1
-    # Fixed setup/tail overhead of splitting a tile in units of 128-key blocks.
-    unit_overhead = 8.0 / total_kv_blocks
+    # Double-buffered KV/Q loads keep per-piece startup overhead small.
+    unit_overhead = 2.0 / total_kv_blocks
 
     def cost(c: int) -> float:
         if c == 1:
@@ -105,7 +105,7 @@ def pick_scan_schedule(num_q: int, seq_len_kv: int, sm_count: int) -> Tuple[int,
         return full_waves + tail_waves / c + tail_waves * unit_overhead
 
     candidates = [1]
-    for c in (2, 4, 8):
+    for c in (2, 3, 4, 5, 6, 8):
         if total_kv_blocks // c >= 8:
             candidates.append(c)
     best_c = min(candidates, key=cost)
@@ -209,8 +209,8 @@ def _scan_sm100(q, kv, kv_scales, weights, ks, ke, origin, inv_delta, th_bucket,
     scales = unit_scales(kv) if bf16 else padded_scales(kv_scales)
     single_split = num_splits == 1 and tail_chunks == 1 and not dense
     _compile_scan_sm100(single_split, bf16, dense)(
-        as_operand(kv), as_operand(q).view(num_q * NUM_HEADS, HEAD_DIM, 1), weights, scales, ks, ke, origin, inv_delta,
-        th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, full_tiles, tail_chunks,
+        as_operand(kv), as_operand(q).view(num_q * NUM_HEADS, HEAD_DIM, 1), weights, scales, ks, ke, origin,
+        inv_delta, th_bucket, cand_val, cand_idx, cand_cnt, num_q, seq_len_kv, num_splits, full_tiles, tail_chunks,
     )
 
 
