@@ -183,6 +183,71 @@ def test_select_fast_and_edge_cases():
         assert_same((out_s, out_i), canonical_topk(ref_in, k))
 
 
+@pytest.mark.parametrize("write_scores", [True, False])
+def test_select_gated_fast_and_edge_cases(write_scores):
+    """Gated 1-pass FP32-log Select (has_gate=True) matches canonical top-k across normal, n==0, n<=K, open-gate,
+    sub-gate fallback, extreme scales, signed zeros, NaN/inf, crowded ties, n>8192, and write_scores=False."""
+    g = torch.Generator(device="cuda").manual_seed(31)
+    for cap, k in ((4096, 2048), (8192, 2048), (10000, 2048), (4096, 1), (4096, 777)):
+        rows = 12
+        scores = torch.randn(rows, cap, generator=g, device="cuda", dtype=torch.float32)
+        scores[1] *= 1e6  # far past FP16 max
+        scores[2] *= 1e-6  # far below FP16 normal min
+        scores[3].fill_(0.0)
+        scores[3, ::2] = -0.0  # signed zero tie + zero span fallback
+        scores[4, :600] = 5.0  # >BUCKET_LIMIT identical top scores (sample sort fallback)
+        scores[5, :3000] = 1.0  # >TIE_CAP pivot ties (4-pass radix fallback)
+        scores[6, ::7] = float("nan")
+        scores[6, ::11] = float("-inf")
+        scores[6, ::13] = float("inf")
+        scores[7, :cap // 2] = 1e38
+        scores[7, cap // 2:] = -1e38  # infinite span fallback
+        # Rows 8..11 test gated-specific paths: sub-gate fallback, open-gate (inv_delta=0), n<=K, n==0.
+        cand_cnt = torch.full((rows,), cap, dtype=torch.int32, device="cuda")
+        cand_cnt[10] = min(k, 500)
+        cand_cnt[11] = 0
+        # Calibrate gate from finite min/max per row so normal rows hit the 1-pass FP32-log fast path.
+        fin_scores = torch.where(torch.isfinite(scores), scores, torch.zeros_like(scores))
+        hi = fin_scores.amax(dim=1)
+        lo = fin_scores.amin(dim=1)
+        span = (hi - lo).clamp(min=1e-6)
+        origin = -hi
+        inv_delta = 255.0 / span
+        th_bucket = torch.full((rows,), 254, dtype=torch.int32, device="cuda")
+        # Row 8: tight gate so some candidates sit below thr -> triggers sub-gate bad-bit fallback.
+        th_bucket[8] = 10
+        # Row 9: open gate (inv_delta == 0) -> triggers can_f32log=False open-gate path.
+        inv_delta[9] = 0.0
+        # Permute indices per row to verify batched gather and canonical index tie-breaking.
+        perm = torch.argsort(torch.rand(rows, cap, generator=g, device="cuda"), dim=1).int()
+        cand_val = -scores  # CANDIDATES stores -score
+        ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+        ke = cand_cnt.clone()
+        sentinel = 12345.5
+        out_s = torch.full((rows, k), sentinel, dtype=torch.float32, device="cuda")
+        out_i = torch.empty(rows, k, dtype=torch.int32, device="cuda")
+        health = torch.zeros(8, dtype=torch.int64, device="cuda")
+        bad_rows = torch.zeros(64, dtype=torch.int32, device="cuda")
+        launch.select(
+            cand_val, perm, cand_cnt, ks, ke, out_s, out_i, health, bad_rows,
+            write_scores=write_scores, gate=(origin, inv_delta, th_bucket),
+        )
+        # Build dense score table mapped to permuted indices (truncated at cand_cnt per row).
+        ref_dense = torch.full((rows, cap), float("-inf"), device="cuda", dtype=torch.float32)
+        for r in range(rows):
+            nr = int(cand_cnt[r].item())
+            if nr > 0:
+                sr = scores[r, :nr]
+                sr = torch.where(torch.isfinite(sr), sr, torch.tensor(float("-inf"), device="cuda"))
+                ref_dense[r].scatter_(0, perm[r, :nr].long(), sr)
+        ref_s, ref_i = canonical_topk(ref_dense, k)
+        if write_scores:
+            assert_same((out_s, out_i), (ref_s, ref_i))
+        else:
+            assert bool((out_i == ref_i).all()), "indices mismatch when write_scores=False"
+            assert bool((out_s == sentinel).all()), "scores buffer was modified when write_scores=False"
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("return_scores", [True, False])
 def test_refine16_exact(dtype, return_scores):

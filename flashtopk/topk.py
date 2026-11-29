@@ -377,7 +377,8 @@ class Selector:
                     launch.prune_scan(q, q_prune, kv, kv_scales, knsc, weights, w_prune, allowance, prune_ks, ke, *gate,
                                       flag=self._flag, expected_flag=1)
                 pruned = self._flag
-            launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows)
+            launch.select(cand_val, cand_idx, cand_cnt, ks, ke, scores, indices, health, bad_rows,
+                          write_scores=self.return_scores, gate=(origin, inv_delta, th_bucket))
             self._recovery.run(q, kv, kv_scales, weights, ks, ke, health, bad_rows, scores, indices)
         return health, pruned, estimate
 
